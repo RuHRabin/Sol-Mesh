@@ -6,7 +6,6 @@ import com.example.crypto.AeadCipher
 import com.example.crypto.IdentityManager
 import com.example.data.AppDatabase
 import com.example.data.TransferEntity
-import com.example.p2p.ConnectionManager
 import com.example.protocol.FileCommandType
 import com.example.protocol.FileEnvelope
 import kotlinx.coroutines.CoroutineScope
@@ -22,6 +21,12 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
+/** What a file transfer needs from the connection to a peer. */
+interface FileLink {
+    fun isConnected(peerId: String): Boolean
+    fun sendFileEnvelope(recipientPeerId: String, envelope: FileEnvelope): Boolean
+}
+
 /**
  * Direct Chunked Peer-to-Peer File Transfer Manager.
  * Operates over /p2p-file/1.0.0 stream with zero cloud involvement.
@@ -32,7 +37,7 @@ class FileTransferManager(
     private val context: Context,
     private val scope: CoroutineScope,
     private val database: AppDatabase,
-    private val connectionManager: ConnectionManager
+    private val connectionManager: FileLink
 ) {
     companion object {
         private const val TAG = "FileTransferManager"
