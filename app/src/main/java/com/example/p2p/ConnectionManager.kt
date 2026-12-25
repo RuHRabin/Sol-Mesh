@@ -8,6 +8,7 @@ import com.example.crypto.IdentityManager
 import com.example.protocol.ChatEnvelope
 import com.example.protocol.ChatPlaintextPayload
 import com.example.protocol.FileEnvelope
+import com.example.transfer.FileLink
 import com.example.protocol.HandshakeEnvelope
 import com.example.protocol.HandshakeStep
 import kotlinx.coroutines.CoroutineScope
@@ -39,7 +40,7 @@ class ConnectionManager(
     private val onFileEnvelopeReceived: (FileEnvelope) -> Unit,
     private val onPeerStateChanged: (String, PeerConnectionState, String?) -> Unit,
     private val onPeerRecordDiscovered: (PeerRecord) -> Unit = {}
-) {
+) : FileLink {
     /**
      * Called once an INBOUND peer has proven its identity, before the connection is used.
      * The boolean says whether both people deliberately started it (no question needed).
@@ -83,7 +84,7 @@ class ConnectionManager(
         onPeerStateChanged(peerId, state, reason)
     }
 
-    fun isConnected(peerId: String): Boolean {
+    override fun isConnected(peerId: String): Boolean {
         return connections[peerId]?.stream?.isConnected == true
     }
 
@@ -542,7 +543,7 @@ class ConnectionManager(
         }
     }
 
-    fun sendFileEnvelope(recipientPeerId: String, envelope: FileEnvelope): Boolean {
+    override fun sendFileEnvelope(recipientPeerId: String, envelope: FileEnvelope): Boolean {
         val conn = connections[recipientPeerId] ?: return false
         return try {
             // File commands and chunks are encrypted with the same Double Ratchet session as chat

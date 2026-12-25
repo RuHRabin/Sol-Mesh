@@ -6,12 +6,13 @@ import com.example.crypto.AeadCipher
 import com.example.crypto.IdentityManager
 import com.example.data.AppDatabase
 import com.example.data.TransferEntity
-import com.example.p2p.ConnectionManager
 import com.example.protocol.FileCommandType
 import com.example.protocol.FileEnvelope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -21,6 +22,12 @@ import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+
+/** What a file transfer needs from the connection to a peer. */
+interface FileLink {
+    fun isConnected(peerId: String): Boolean
+    fun sendFileEnvelope(recipientPeerId: String, envelope: FileEnvelope): Boolean
+}
 
 /**
  * Direct Chunked Peer-to-Peer File Transfer Manager.
@@ -32,7 +39,7 @@ class FileTransferManager(
     private val context: Context,
     private val scope: CoroutineScope,
     private val database: AppDatabase,
-    private val connectionManager: ConnectionManager
+    private val connectionManager: FileLink
 ) {
     companion object {
         private const val TAG = "FileTransferManager"
@@ -44,6 +51,26 @@ class FileTransferManager(
 
     private val activeSendJobs = ConcurrentHashMap<String, Job>()
     private val transferLocks = ConcurrentHashMap<String, Any>()
+
+    /**
+     * Messages wait here and are handled one by one, in the order they arrived. Handled side by side,
+     * FILE_COMPLETE could check the file before its last chunks were written.
+     */
+    private val incoming = Channel<FileEnvelope>(Channel.UNLIMITED)
+
+    init {
+        scope.launch(Dispatchers.IO) {
+            for (envelope in incoming) {
+                try {
+                    handleEnvelope(envelope)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error handling ${envelope.command}: ${e.message}", e)
+                }
+            }
+        }
+    }
 
     private fun sanitizeFileName(raw: String?): String {
         var name = (raw ?: "").substringAfterLast('/').substringAfterLast('\\')
@@ -112,30 +139,31 @@ class FileTransferManager(
      * Handles incoming FileEnvelope messages from remote peer.
      */
     fun handleIncomingFileEnvelope(envelope: FileEnvelope) {
-        scope.launch(Dispatchers.IO) {
-            // Every command except FILE_INIT must refer to an existing transfer with this peer,
-            // in the right direction.
-            if (envelope.command != FileCommandType.FILE_INIT) {
-                val t = database.transferDao().getTransferByFileId(envelope.fileId) ?: return@launch
-                if (t.peerId != envelope.senderPeerId) return@launch
-                val incomingCommand = envelope.command == FileCommandType.FILE_CHUNK ||
-                    envelope.command == FileCommandType.FILE_COMPLETE
-                val outgoingCommand = envelope.command == FileCommandType.FILE_ACCEPT ||
-                    envelope.command == FileCommandType.FILE_ACK ||
-                    envelope.command == FileCommandType.FILE_RESUME
-                if (incomingCommand && t.isOutgoing) return@launch
-                if (outgoingCommand && !t.isOutgoing) return@launch
-            }
-            when (envelope.command) {
-                FileCommandType.FILE_INIT -> handleFileInit(envelope)
-                FileCommandType.FILE_ACCEPT -> handleFileAccept(envelope)
-                FileCommandType.FILE_REJECT -> handleFileReject(envelope)
-                FileCommandType.FILE_CHUNK -> handleFileChunk(envelope)
-                FileCommandType.FILE_ACK -> handleFileAck(envelope)
-                FileCommandType.FILE_RESUME -> handleFileResume(envelope)
-                FileCommandType.FILE_COMPLETE -> handleFileComplete(envelope)
-                FileCommandType.FILE_ERROR -> handleFileError(envelope)
-            }
+        incoming.trySend(envelope)
+    }
+
+    private suspend fun handleEnvelope(envelope: FileEnvelope) {
+        // Every command except FILE_INIT must refer to an existing transfer with this peer,
+        // in the right direction.
+        if (envelope.command != FileCommandType.FILE_INIT) {
+            val t = database.transferDao().getTransferByFileId(envelope.fileId) ?: return
+            if (t.peerId != envelope.senderPeerId) return
+            val incomingCommand = envelope.command == FileCommandType.FILE_CHUNK ||
+                envelope.command == FileCommandType.FILE_COMPLETE
+            val outgoingCommand = envelope.command == FileCommandType.FILE_ACCEPT ||
+                envelope.command == FileCommandType.FILE_ACK
+            if (incomingCommand && t.isOutgoing) return
+            if (outgoingCommand && !t.isOutgoing) return
+        }
+        when (envelope.command) {
+            FileCommandType.FILE_INIT -> handleFileInit(envelope)
+            FileCommandType.FILE_ACCEPT -> handleFileAccept(envelope)
+            FileCommandType.FILE_REJECT -> handleFileReject(envelope)
+            FileCommandType.FILE_CHUNK -> handleFileChunk(envelope)
+            FileCommandType.FILE_ACK -> handleFileAck(envelope)
+            FileCommandType.FILE_RESUME -> handleFileResume(envelope)
+            FileCommandType.FILE_COMPLETE -> handleFileComplete(envelope)
+            FileCommandType.FILE_ERROR -> handleFileError(envelope)
         }
     }
 
@@ -182,6 +210,9 @@ class FileTransferManager(
             Log.w(TAG, "Rejected FILE_INIT with path escaping transfers directory")
             return
         }
+
+        // An empty file has no chunks to create it
+        if (totalSize == 0L) destFile.createNewFile()
 
         // Check if partially downloaded
         val existingBytes = if (destFile.exists()) destFile.length() else 0L
@@ -355,16 +386,37 @@ class FileTransferManager(
 
     private suspend fun handleFileAck(env: FileEnvelope) {
         val next = env.nextExpectedChunk ?: return
-        database.transferDao().updateProgress(
-            fileId = env.fileId,
-            chunksTransferred = next,
-            status = "TRANSFERRING",
-            updatedAt = System.currentTimeMillis()
-        )
+        // The last ACKs arrive after everything was sent: they must not reopen a finished transfer
+        database.transferDao().updateProgressIfTransferring(env.fileId, next, System.currentTimeMillis())
     }
 
     private suspend fun handleFileResume(env: FileEnvelope) {
-        handleFileAccept(env)
+        val transfer = database.transferDao().getTransferByFileId(env.fileId) ?: return
+        if (transfer.isOutgoing) {
+            handleFileAccept(env)
+            return
+        }
+        // The sender wants to go on: tell it which chunk we need next
+        if (transfer.status == "CANCELLED" || transfer.status == "COMPLETED" || !isPeerAllowed(transfer.peerId)) return
+        connectionManager.sendFileEnvelope(
+            transfer.peerId,
+            FileEnvelope(
+                command = FileCommandType.FILE_ACCEPT,
+                fileId = env.fileId,
+                senderPeerId = "",
+                recipientPeerId = transfer.peerId,
+                chunkIndex = reopenIncoming(transfer)
+            )
+        )
+    }
+
+    /** Makes an incoming transfer accept chunks again, and returns the first chunk it still needs. */
+    private suspend fun reopenIncoming(transfer: TransferEntity): Int {
+        val next = (File(transfer.localFilePath).length() / transfer.chunkSize).toInt().coerceAtMost(transfer.chunksTotal)
+        // every chunk is here but the file failed its check: start again
+        val start = if (transfer.chunksTransferred >= transfer.chunksTotal) 0 else next
+        database.transferDao().updateProgress(transfer.fileId, start, "TRANSFERRING", System.currentTimeMillis())
+        return start
     }
 
     private suspend fun handleFileComplete(env: FileEnvelope) {
@@ -402,25 +454,14 @@ class FileTransferManager(
             val transfer = database.transferDao().getTransferByFileId(fileId) ?: return@launch
             if (!connectionManager.isConnected(transfer.peerId)) return@launch
 
-            if (transfer.isOutgoing) {
-                val resumeEnv = FileEnvelope(
-                    command = FileCommandType.FILE_RESUME,
-                    fileId = fileId,
-                    senderPeerId = "",
-                    recipientPeerId = transfer.peerId,
-                    chunkIndex = transfer.chunksTransferred
-                )
-                connectionManager.sendFileEnvelope(transfer.peerId, resumeEnv)
-            } else {
-                val resumeEnv = FileEnvelope(
-                    command = FileCommandType.FILE_RESUME,
-                    fileId = fileId,
-                    senderPeerId = "",
-                    recipientPeerId = transfer.peerId,
-                    chunkIndex = transfer.chunksTransferred
-                )
-                connectionManager.sendFileEnvelope(transfer.peerId, resumeEnv)
-            }
+            val resumeEnv = FileEnvelope(
+                command = FileCommandType.FILE_RESUME,
+                fileId = fileId,
+                senderPeerId = "",
+                recipientPeerId = transfer.peerId,
+                chunkIndex = if (transfer.isOutgoing) transfer.chunksTransferred else reopenIncoming(transfer)
+            )
+            connectionManager.sendFileEnvelope(transfer.peerId, resumeEnv)
         }
     }
 

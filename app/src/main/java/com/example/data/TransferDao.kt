@@ -30,6 +30,9 @@ interface TransferDao {
     @Query("UPDATE transfers SET chunksTransferred = :chunksTransferred, updatedAt = :updatedAt, status = :status WHERE fileId = :fileId")
     suspend fun updateProgress(fileId: String, chunksTransferred: Int, status: String, updatedAt: Long)
 
+    @Query("UPDATE transfers SET chunksTransferred = :chunksTransferred, updatedAt = :updatedAt WHERE fileId = :fileId AND status = 'TRANSFERRING'")
+    suspend fun updateProgressIfTransferring(fileId: String, chunksTransferred: Int, updatedAt: Long)
+
     @Query("UPDATE transfers SET status = :status, updatedAt = :updatedAt WHERE fileId = :fileId")
     suspend fun updateStatus(fileId: String, status: String, updatedAt: Long)
 
